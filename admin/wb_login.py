@@ -188,6 +188,54 @@ def _decode_jwt_payload(token: str) -> dict | None:
         return None
 
 
+#: 取账号信息的重试间隔（秒）。见 `_account_from_client` 的说明。
+_ACCOUNT_RETRY_DELAYS = (0.0, 0.45, 1.1)
+
+#: 上游账号对象里可能承载 uid 的字段（按优先级）。
+_UID_FIELDS = ("uid", "id", "accountId", "oneidAccountId", "uin")
+
+
+def _account_uid(account: dict | None) -> str:
+    """从上游账号对象里取 uid；取不到返回空串。"""
+    if not isinstance(account, dict):
+        return ""
+    for key in _UID_FIELDS:
+        value = account.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    # `uniqueUserId` 形如 `personal_<uid>`：前缀是账号类型，后缀才是 uid。
+    unique = account.get("uniqueUserId")
+    if isinstance(unique, str) and "_" in unique:
+        tail = unique.rsplit("_", 1)[-1].strip()
+        if tail:
+            return tail
+    return ""
+
+
+def account_uid_from_token(token: dict | str | None) -> str:
+    """从 accessToken 的 JWT 里取账号 uid（sub）。取不到返回空串。"""
+    raw = token if isinstance(token, str) else str((token or {}).get("accessToken") or "")
+    claims = _decode_jwt_payload(raw) or {}
+    sub = claims.get("sub")
+    return sub.strip() if isinstance(sub, str) and sub.strip() else ""
+
+
+def resolve_account_uid(account: dict | None, token: dict | str | None) -> str:
+    """确定这个账号的 uid：先看上游账号对象，再看令牌自己的 sub。"""
+    return _account_uid(account) or account_uid_from_token(token)
+
+
+def _merge_account(base: dict, extra: dict) -> dict:
+    """把 extra 里**有值而 base 里没有**的字段补进去（不覆盖已有值）。"""
+    if not extra:
+        return base or {}
+    merged = dict(base or {})
+    for key, value in extra.items():
+        if value and not merged.get(key):
+            merged[key] = value
+    return merged
+
+
 def validate_credential(raw: str | dict) -> CredentialCheck:
     """严格校验「auth 之后的授权 JSON」是否是一份可用的客户端凭证。
 
@@ -767,25 +815,76 @@ def _fetch_credential(sess: PhoneLoginSession) -> dict:
     return data
 
 
-def _fetch_account(sess: PhoneLoginSession, credential: dict) -> dict:
-    """用刚拿到的 token 拉一次账号信息（拿 uid / 昵称 / 手机号用于落库与展示）。"""
-    token = credential["accessToken"]
+def _account_from_client(client: "httpx.Client", credential: dict) -> dict:
+    """在给定 client 上请求 `/v2/plugin/accounts`，带重试与诊断日志。
+
+    为什么要重试：登录**刚完成**时账号未必已经在 `/v2/plugin/accounts`
+    里就绪，首次常见 `12151 登录态无效（未选择账号）` 或空列表，隔几百
+    毫秒再要就有了。三次都拿不到才走兜底（见 `_fetch_account_by_token`
+    与 `build_credential_json` 的 JWT 兜底）。
+    """
+    token = str(credential.get("accessToken") or "")
     domain = credential.get("domain") or urllib.parse.urlparse(HOST).netloc
-    r = sess.client.get(
-        f"{HOST}/v2/plugin/accounts",
-        headers=sess._headers({
-            "Authorization": "Bearer " + token,
-            "X-Domain": domain,
-            "X-No-User-Id": "true",
-            "X-No-Enterprise-Id": "true",
-            "X-No-Department-Info": "true",
-        }))
-    obj = _upstream_json(r)
-    if obj.get("code") != 0:
+    reason = ""
+    for attempt, delay in enumerate(_ACCOUNT_RETRY_DELAYS, 1):
+        if delay:
+            time.sleep(delay)
+        try:
+            r = client.get(
+                f"{HOST}/v2/plugin/accounts",
+                headers={"User-Agent": WEB_UA,
+                         "Accept": "application/json, text/plain, */*",
+                         "Authorization": "Bearer " + token,
+                         "X-Domain": domain,
+                         "X-No-User-Id": "true",
+                         "X-No-Enterprise-Id": "true",
+                         "X-No-Department-Info": "true"})
+            obj = _upstream_json(r)
+        except Exception as e:      # 网络 / 非 JSON / 被风控拦
+            reason = f"第{attempt}次 {type(e).__name__}: {e}"
+            continue
+        if obj.get("code") == 0:
+            accounts = ((obj.get("data") or {}).get("accounts")) or []
+            first = accounts[0] if accounts else None
+            if isinstance(first, dict) and _account_uid(first):
+                return first
+            reason = f"第{attempt}次 code=0 但 accounts 为空"
+            continue
+        reason = (f"第{attempt}次 code={obj.get('code')} "
+                  f"msg={str(obj.get('msg'))[:120]}")
+    _logger.warning("wb_login: 取账号信息失败（将走零 cookie 兜底）token=%s… 原因：%s",
+                    token[:8], reason)
+    return {}
+
+
+def _fetch_account(sess: PhoneLoginSession, credential: dict) -> dict:
+    """用刚拿到的 token 拉一次账号信息（拿 uid / 昵称 / 手机号用于落库与展示）。
+
+    失败**不抛错**：uid 还能从 accessToken 的 JWT 里取（见
+    `account_uid_from_token`），绝不能因为「展示用字段」把一次已经成功
+    的登录废掉。但必须留痕 —— 原来这里静默返回 {}，线上只表现为一句
+    「生成的凭证未通过自检：account.uid 缺失」，日志里一个字都没有。
+    """
+    return _account_from_client(sess.client, credential)
+
+
+def _fetch_account_by_token(credential: dict) -> dict:
+    """不依赖任何 cookie 再取一次账号信息（官方接力路径同款）。
+
+    为什么要第二条路：上面那条用的是**登录会话的 client**，jar 里带着
+    console 的 Keycloak cookie。带 cookie 又带 Bearer 时上游可能走「按
+    cookie 认人」的分支，于是账号列表为空 —— 而同样的 token 用零 cookie
+    的 client 请求是正常的。两条都试，比只试一条稳。
+    """
+    try:
+        with httpx.Client(
+                headers={"User-Agent": WEB_UA},
+                timeout=httpx.Timeout(HTTP_TIMEOUT, connect=HTTP_CONNECT_TIMEOUT,
+                                      pool=HTTP_CONNECT_TIMEOUT)) as c:
+            return _account_from_client(c, credential)
+    except Exception as e:
+        _logger.warning("wb_login: 零 cookie 取账号信息也失败：%s", e)
         return {}
-    data = obj.get("data") or {}
-    accounts = data.get("accounts") or []
-    return accounts[0] if accounts else {}
 
 
 def verify_sms(sess: PhoneLoginSession, code: str) -> dict:
@@ -874,6 +973,13 @@ def _verify_sms_locked(sess: PhoneLoginSession, code: str) -> dict:
     # 11) 换取凭证
     cred = _fetch_credential(sess)
     account = _fetch_account(sess, cred)
+    if not _account_uid(account):
+        # 第一条路（带 console cookie 的会话）没拿到账号对象 → 换零 cookie 的
+        # 那条再要一次（就是官方接力路径用的那条，实测最稳），仍拿不到才靠
+        # `build_credential_json` 里的 JWT 兜底定 uid，绝不让空 uid 落到自检。
+        _logger.info("wb_login: 会话内取账号为空，改走零 cookie 再取一次 sid=%s",
+                     sess.sid[:8])
+        account = _merge_account(account, _fetch_account_by_token(cred))
 
     built = build_credential_json(cred, account)
     check = validate_credential(built)
@@ -895,10 +1001,16 @@ def build_credential_json(token: dict, account: dict) -> str:
     now_ms = int(time.time() * 1000)
     expires_in = int(token.get("expiresIn") or 0)
     refresh_expires_in = int(token.get("refreshExpiresIn") or 0)
+    #: 声明兜底：/v2/plugin/accounts 没给出账号对象时，昵称 / uid 都还能
+    #: 从令牌里取（实测 JWT 载荷带 sub=uid、nickname）。
+    claims = _decode_jwt_payload(str(token.get("accessToken") or "")) or {}
 
     acct = {
-        "uid": str(account.get("uid") or ""),
-        "nickname": str(account.get("nickname") or ""),
+        "uid": resolve_account_uid(account, token),
+        "nickname": str(account.get("nickname")
+                        or claims.get("nickname")
+                        or claims.get("preferred_username")
+                        or ""),
         "uin": str(account.get("uin") or ""),
         "type": str(account.get("type") or "personal"),
         "lastLogin": True,
